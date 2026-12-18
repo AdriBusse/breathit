@@ -1,0 +1,169 @@
+name: Daily Security Audit
+
+on:
+  schedule:
+    # Runs daily at 07:00 UTC
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "package.json"
+      - "package-lock.json"
+
+permissions:
+  contents: read
+
+jobs:
+  npm-audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run npm audit
+        id: audit
+        run: |
+          set +e
+          npm audit --package-lock-only --audit-level=low > audit-report.txt 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat audit-report.txt
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Daily npm audit"
+            echo ""
+            echo '~~~~text'
+            cat audit-report.txt
+            echo '~~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update security alert issue on failure
+        if: steps.audit.outputs.exit_code != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const { owner, repo } = context.repo;
+            const label = "security";
+            const issueTitle = "Security Alert: npm audit found vulnerabilities";
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            let report = "";
+            try {
+              report = fs.readFileSync("audit-report.txt", "utf8");
+            } catch {
+              report = "Audit failed without generating a report.";
+            }
+
+            const maxLen = 50000;
+            if (report.length > maxLen) {
+              report = `${report.slice(0, maxLen)}\n\n... (truncated; see workflow run for full output)`;
+            }
+
+            // Ensure the "security" label exists
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: label });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name: label,
+                  color: "d73a4a",
+                  description: "Security vulnerability alerts",
+                });
+              }
+            }
+
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: label,
+              per_page: 50,
+            });
+
+            const existing = openIssues.find((i) => i.title === issueTitle);
+            const body = [
+              `The \`npm audit\` check failed on \`${context.ref}\`.`,
+              "",
+              `- **Workflow run:** ${runUrl}`,
+              `- **Checked at:** ${new Date().toISOString()}`,
+              "",
+              "<details>",
+              "<summary>npm audit output</summary>",
+              "",
+              "~~~~text",
+              report.trim(),
+              "~~~~",
+              "",
+              "</details>",
+            ].join("\n");
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title: issueTitle,
+                body,
+                labels: [label],
+              });
+            }
+
+      - name: Close resolved security alert issue
+        if: steps.audit.outputs.exit_code == '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueTitle = "Security Alert: npm audit found vulnerabilities";
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "security",
+              per_page: 50,
+            });
+
+            const existing = openIssues.find((i) => i.title === issueTitle);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body: `Resolved: \`npm audit\` passed with 0 vulnerabilities in run ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}.`,
+              });
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                state: "closed",
+              });
+            }
+
+      - name: Fail job if vulnerabilities were found
+        if: steps.audit.outputs.exit_code != '0'
+        env:
+          AUDIT_EXIT_CODE: ${{ steps.audit.outputs.exit_code }}
+        run: |
+          echo "::error::npm audit failed with exit code ${AUDIT_EXIT_CODE}"
+          exit 1
